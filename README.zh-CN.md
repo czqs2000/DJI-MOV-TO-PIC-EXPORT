@@ -1,6 +1,6 @@
 # DJI MOV-TO-PIC EXPORT
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [한국어](README.ko.md) | [日本語](README.ja.md) | [Español](README.es.md) | [Português](README.pt.md) | [العربية](README.ar.md)
 
 一款把大疆无人机视频抽帧为高分辨率照片、写入 GPS 与拍摄参数、并导出飞行轨迹的 Windows 桌面工具。
 

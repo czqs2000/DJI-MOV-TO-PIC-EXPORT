@@ -1,0 +1,168 @@
+# DJI MOV-TO-PIC EXPORT
+
+[English](README.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | **Español** | [Português](README.pt.md) | [العربية](README.ar.md)
+
+Una herramienta de escritorio para Windows que convierte fotogramas de vídeos de drones DJI en fotos de alta resolución con GPS y EXIF, y exporta la trayectoria de vuelo como KML / GPX.
+
+Carga un vídeo MOV/MP4 junto con su archivo `.srt` del mismo nombre (el archivo de telemetría que genera DJI FLY cuando se activa «Vídeo Subtitles»), permite reproducir, pausar y avanzar fotograma a fotograma, y exporta el fotograma pausado como JPG o PNG escribiendo en EXIF las coordenadas GPS, la hora de captura, los parámetros de cámara y los derechos de autor.
+
+---
+
+## ¿Por qué existe este software?
+
+La resolución de los vídeos de los drones DJI no deja de aumentar. Un solo fotograma extraído de un vídeo 4K o 5.1K ya es una fotografía de alta resolución utilizable. Por tanto, no hace falta tomar fotos por separado mientras se graba, lo que ahorra batería y aumenta el tiempo de vuelo. Esta herramienta automatiza la extracción y, sobre todo, traslada la telemetría registrada en el archivo de subtítulos de DJI a los metadatos de la foto.
+
+## Funcionalidades
+
+**Vídeo y reproducción**
+- Admite `.mov`, `.mp4`, `.m4v`, `.avi`, `.mkv`; adición múltiple, añadir carpeta, lista con arrastrar y soltar, botón «Abrir ubicación del archivo».
+- Reproducir / pausar / paso de fotograma, barra de búsqueda, código de tiempo, carpeta de salida que sigue al archivo seleccionado.
+- Decodificación por GPU (D3D11VA) o por software, seleccionable en la interfaz con el backend activo mostrado en tiempo real; si la GPU no está disponible, vuelve automáticamente a software y lo indica.
+- La decodificación se ejecuta en un hilo independiente y la vista previa se reduce al tamaño de pantalla, para que la reproducción 4K / 5.1K no bloquee la interfaz.
+
+**Exportar imágenes**
+- JPG (calidad 1–100) o PNG (sin pérdidas, compresión 0–9).
+- Busca el cue del SRT correspondiente al código de tiempo `[start, end)` y escribe estos campos EXIF:
+
+  | Campo EXIF | Origen en el SRT |
+  | --- | --- |
+  | GPSLatitude / GPSLongitude / GPSLatitudeRef / GPSLongitudeRef | `latitude`, `longitude` (acepta el error tipográfico `longtitude` de DJI) |
+  | GPSAltitude | `abs_alt` |
+  | DateTimeOriginal | línea de hora de grabación |
+  | ExposureTime | `shutter` |
+  | FNumber | `fnum` (valor DJI dividido entre 100) |
+  | ISOSpeedRatings | `iso` |
+  | ExposureBiasValue | `ev` |
+  | FocalLength | `focal_len` (valor DJI dividido entre 10) |
+  | UserComment | texto completo de parámetros |
+  | Copyright | campo editable, por defecto `Xiaolu Chu / 初晓璐` |
+
+- Los selectores N/S y E/O determinan el signo de las coordenadas (por defecto N, E).
+- Dos casillas desactivadas por defecto y que nunca se guardan en la configuración: **No escribir información EXIF** (omite todos los metadatos) y **No escribir información de ubicación** (omite solo latitud/longitud).
+- JPG usa el segmento APP1/EXIF; PNG usa el chunk estándar `eXIf` insertado después de `IHDR`.
+- Nombre de salida: `{nombre_original}_{mm}{ss}{tt}.{ext}` — `mm` minutos, `ss` segundos, `tt` centésimas de segundo (dos dígitos), p. ej. `DJI_0052_000160.jpg`.
+
+**Exportar trayectoria GPS**
+- Sección dedicada «3 · Exportar trayectoria GPS»: elegir KML o GPX, hemisferio y archivo de destino.
+- KML 2.2 genera una sola trayectoria `LineString` (un único Placemark), con `<TimeSpan>` entre la primera y la última hora UTC y una descripción con el rango de códigos de tiempo SRT y el número de puntos.
+- GPX 1.1 genera un `<trk>` con puntos `<trkseg>/<trkpt>` que incluyen `<ele>`, `<time>` UTC y el código de tiempo SRT.
+- Los códigos de tiempo siempre aparecen en nombres/descripciones; las marcas de tiempo UTC se añaden solo si el SRT contiene hora de grabación.
+
+**Interfaz**
+- Siete idiomas: 中文, English, 한국어, 日本語, Español, Português, العربية (con disposición RTL automática para árabe).
+- Barra de menú: Archivo / Idioma / Cómo obtener subtítulos / Buy me a coffee / Acerca de, más ayuda integrada con la captura del ajuste «Video Subtitles» de DJI FLY y una introducción al software.
+
+---
+
+## Descarga e instalación
+
+Descargue `DJI MOV-TO-PIC EXPORT.exe` desde [Releases](https://github.com/czqs2000/DJI-MOV-TO-PIC-EXPORT/releases). Es un único archivo: no requiere instalar Python.
+
+Mantenga estas tres imágenes **en la misma carpeta que el exe** (se leen en tiempo de ejecución, no se empaquetan):
+
+| Archivo | Uso |
+| --- | --- |
+| `dji.jpg` | captura en la ayuda «Cómo obtener subtítulos» |
+| `ko-fi_qrcode.jpg` | código QR de donación Ko-Fi |
+| `alipay_qrcode.jpg` | código QR de donación Alipay |
+
+Si falta alguna, el diálogo muestra un aviso en lugar de fallar.
+
+## Inicio rápido
+
+1. En DJI FLY, active **Vídeo Subtitles** en la interfaz de Cámara / 拍摄 (véase más abajo); tras grabar obtendrá un `.srt` con el mismo nombre que el vídeo.
+2. Añada el vídeo (deje el `.srt` junto a él o cárguelo manualmente).
+3. Reproduzca o arrastre hasta el fotograma deseado y pause.
+4. Elija JPG/PNG, calidad, carpeta de salida, derechos de autor, hemisferio y las dos opciones EXIF.
+5. Pulse **Exportar fotograma actual**.
+6. Para la trayectoria de vuelo, use la sección «Exportar trayectoria GPS» y elija KML o GPX.
+
+### Cómo obtener los subtítulos de DJI
+
+![Ajuste Video Subtitles en DJI FLY](docs/dji_fly_subtitles.jpg)
+
+1. Abra la interfaz de vuelo en DJI FLY.
+2. Cambie el modo de captura a vídeo.
+3. Toque «...» en la esquina superior derecha.
+4. Seleccione la pestaña «拍摄» (Camera en la versión inglesa).
+5. Active **Vídeo Subtitles** (视频字幕).
+
+Después de grabar aparece un archivo `.srt` con el mismo nombre que el vídeo.
+
+## El formato SRT de DJI
+
+Cada cue cubre un intervalo breve y repite la telemetría de ese fotograma:
+
+```
+1
+00:00:00,000 --> 00:00:00,040
+<font size="28">FrameCnt : 1, DiffTime : 40ms
+2026-12-13 12:00:00,000,000
+[iso : 100] [shutter : 1/500.0] [fnum : 280] [ev : -0.3] [ct : 5600] [focal_len : 240] [latitude : 30.123456] [longtitude : 120.654321] [abs_alt : 123.45]</font>
+```
+
+El analizador lee `latitude`, `longitude`/`longtitude`, `shutter`, `fnum`, `iso`, `ev`, `focal_len`, `abs_alt` y la línea de hora de grabación. DJI guarda `fnum` y `focal_len` multiplicados por 100 y 10, así que la herramienta los convierte de vuelta. La coincidencia de cue usa un intervalo cerrado por la izquierda y abierto por la derecha `[start, end)`; los huecos usan el cue anterior más cercano.
+
+## Decodificación y rendimiento
+
+El desplegable «Modo de decodificación» ofrece Automático (GPU primero) / GPU / Software, y la etiqueta muestra el backend real, p. ej. `FFMPEG · GPU (D3D11VA)`.
+
+Medido con un `DJI_0052.MOV` real (HEVC 5120×2700, 29,97 fps, 1550 fotogramas):
+
+| Modo | Fotogramas mostrados | Sincronía de línea de tiempo | Bloqueo de GUI |
+| --- | --- | --- | --- |
+| Automático / GPU | ~21 fps | 29 fps | 0,5 ms |
+| Software | ~6 fps | 18,7 fps | 0,28 ms |
+
+La GPU ofrece unas 3,5 veces más fotogramas en pantalla. El HEVC 5.1K no alcanza 30 fps porque OpenCV debe convertir cada fotograma a resolución completa de vuelta a BGR en memoria del sistema; esa copia no se puede evitar en esta arquitectura de archivo único. Los fotogramas exportados se leen siempre a resolución original con decodificación por software para garantizar calidad estable.
+
+## Compilar desde el código fuente
+
+- Python 3.13 (probado en 3.13.14), Windows.
+- Dependencias: PySide6 6.9.3, opencv-python 5.1.0.95, numpy 2.5.5, piexif, PyInstaller 6.22.3.
+
+```bat
+pip install PySide6 opencv-python numpy piexif pyinstaller
+build.bat
+```
+
+`build.bat` invoca PyInstaller con `--onefile --windowed`, incrusta `app.ico` y excluye QtWebEngine/QML/Quick/tkinter para mantener el exe en ~93 MB. `tools/fetch_wheels.py` descarga wheels offline y `tools/make_icon.py` regenera el icono.
+
+Ejecute el código con `python mov_gps_exporter.py`; las pruebas están en `tests/` (p. ej. `python tests/selftest.py`, `python tests/gui_track_export.py`).
+
+## Estructura del proyecto
+
+```
+mov_gps_exporter.py     ventana principal, hilo de reproducción, análisis SRT, escritura EXIF, exportación
+track_export.py         generación KML / GPX (solo biblioteca estándar)
+dialogs.py              diálogos de autor / idioma / donación / ayuda de subtítulos / funciones
+i18n.py                 166 cadenas en 7 idiomas
+menu_icons.py           iconos vectoriales dibujados a mano
+menubar_style.py        corrección QProxyStyle para icono+texto en Qt6
+tools/                  generador de icono y descargador de wheels
+tests/                  autopruebas, pruebas GUI de humo, benchmarks de decodificación
+docs/                   imágenes de documentación
+```
+
+## Limitaciones conocidas
+
+- Sin reproducción de audio (solo fotogramas de vídeo).
+- La reproducción HEVC 5.1K es fluida pero por debajo de la tasa original; véase la tabla anterior.
+- Las imágenes QR no se empaquetan: al mover el exe hay que mover también las tres imágenes.
+- Los derechos de autor en chino se escriben en UTF-8 en EXIF (bytes correctos), pero pueden verse mal en el panel de propiedades de Windows antiguo.
+- La decodificación GPU depende del controlador y del códec; con H.264 4K ambos modos alcanzan 25 fps.
+
+## Autor
+
+**Xiaolu Chu / 初晓璐** — fotógrafo de Getty Images, aficionado al todoterreno, guía bilingüe en China.
+
+- Correo: czqs2000@163.com
+- Sitio web: https://www.ChinaTravelBigBang.com
+- Instagram: https://www.instagram.com/chinatravelbigbang/
+- X: https://x.com/cntravelbigbang
+
+Si le resulta útil, puede invitar al autor a un café por Ko-Fi o Alipay desde el menú «Buy me a coffee».
+
+---
+
+© Xiaolu Chu / 初晓璐

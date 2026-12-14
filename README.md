@@ -1,6 +1,6 @@
 # DJI MOV-TO-PIC EXPORT
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [Español](README.es.md) | [Português](README.pt.md) | [العربية](README.ar.md)
 
 A Windows desktop tool that turns frames from DJI drone videos into high-resolution, geotagged photos — and exports the flight path as KML / GPX.
 
