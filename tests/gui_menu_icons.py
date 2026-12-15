@@ -18,7 +18,8 @@ from menubar_style import MenuBarIconTextStyle
 TOP_KEYS = ['menu_file', 'menu_language', 'menu_srt_help',
             'menu_donate', 'menu_about']
 SUB_KEYS = ['act_add_files', 'act_add_folder', 'act_exit', 'act_author',
-            'act_software', 'act_switch_lang', 'act_export_track']
+            'act_software', 'act_switch_lang', 'act_export_track',
+            'act_view_map']
 
 
 def check(cond, msg):

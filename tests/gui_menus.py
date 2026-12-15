@@ -76,8 +76,8 @@ def main():
     file_menu = acts[0].menu()
     file_items = [a.text() for a in file_menu.actions() if not a.isSeparator()]
     check(file_items == [T('act_add_files'), T('act_add_folder'),
-                         T('act_export_track'), T('act_exit')],
-          f'文件菜单四项: {file_items}')
+                         T('act_export_track'), T('act_view_map'), T('act_exit')],
+          f'文件菜单五项: {file_items}')
     about_items = [a.text() for a in acts[4].menu().actions() if not a.isSeparator()]
     check(about_items == [T('act_author'), T('act_software')],
           f'关于菜单含作者信息与软件功能介绍: {about_items}')

@@ -20,20 +20,25 @@ import cv2
 import numpy as np
 import piexif
 from PySide6.QtCore import (Qt, QSettings, QThread, Signal, QUrl, QProcess,
-                            QMutex, QMutexLocker, QElapsedTimer)
-from PySide6.QtGui import (QImage, QPixmap, QShortcut, QKeySequence, QIcon,
-                           QFont, QActionGroup, QDesktopServices)
+                            QMutex, QMutexLocker, QElapsedTimer, QEvent,
+                            QPoint, QRect, QTimer, QItemSelectionModel)
+from PySide6.QtGui import (QBrush, QColor, QImage, QPixmap, QShortcut,
+                           QKeySequence, QIcon, QFont, QActionGroup,
+                           QDesktopServices)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QLineEdit,
     QComboBox, QSlider, QFileDialog, QMessageBox, QGridLayout, QVBoxLayout,
     QHBoxLayout, QGroupBox, QSizePolicy, QStatusBar, QListWidget,
     QListWidgetItem, QAbstractItemView, QMenu, QDialog, QCheckBox,
+    QProgressBar,
 )
 from i18n import (T, LANGS, LANGUAGE_NAMES, set_language, current_language,
                   DEFAULT_LANG, DEFAULT_COPYRIGHT)
 from dialogs import (AuthorDialog, LanguageDialog, DonateDialog,
                      SrtHelpDialog, SoftwareInfoDialog)
-from track_export import collect_points, write_track, format_tc
+from track_export import (collect_points, write_track, write_tracks,
+                          format_tc, valid_latlon)
+from map_view import TrackMapDialog, MIME_MAP_TRACKS, BASE_MODES
 from menu_icons import menu_icon
 from menubar_style import MenuBarIconTextStyle
 
@@ -143,6 +148,7 @@ class Cue:
     body: str
     lat: float | None = None
     lon: float | None = None
+    bad_gps: bool = False             # 字幕写了经纬度但为 (0,0)/越界等异常值(仅用于加载提示)
     shoot_dt: str | None = None      # EXIF 格式 "YYYY:MM:DD HH:MM:SS"
     subsec: str | None = None        # 毫秒 "123"
     exposure_time: tuple | None = None
@@ -186,10 +192,24 @@ def parse_srt(path):
 
         lat_m = LAT_RE.search(body)
         lon_m = LON_RE.search(body)
+        cue_lat = float(lat_m.group(1)) if lat_m else None
+        cue_lon = float(lon_m.group(1)) if lon_m else None
+        # DJI 未定位时写 0.000000/0.000000: 当作无有效 GPS, 避免地图跑到非洲西海岸、
+        # 也避免把 (0,0) 写进导出图片的 EXIF GPS; 另外记录异常标记, 加载完成后提示用户
+        bad_gps = False
+        if cue_lat is not None and cue_lon is not None and not valid_latlon(cue_lat, cue_lon):
+            cue_lat = cue_lon = None
+            bad_gps = True
+        elif (cue_lat is not None and not (-90.0 <= cue_lat <= 90.0)
+              or cue_lon is not None and not (-180.0 <= cue_lon <= 180.0)):
+            bad_gps = True
+            if cue_lat is not None and not (-90.0 <= cue_lat <= 90.0):
+                cue_lat = None
+            if cue_lon is not None and not (-180.0 <= cue_lon <= 180.0):
+                cue_lon = None
         cue = Cue(
             start=start, end=end, body=body,
-            lat=float(lat_m.group(1)) if lat_m else None,
-            lon=float(lon_m.group(1)) if lon_m else None,
+            lat=cue_lat, lon=cue_lon, bad_gps=bad_gps,
         )
 
         dt = SHOOT_DT_RE.search(body)
@@ -494,7 +514,8 @@ def open_capture(path, mode='auto'):
 # 解码线程
 # ---------------------------------------------------------------------------
 class Decoder(QThread):
-    frame_ready = Signal(int, object)   # (帧号, 显示尺寸的 RGB ndarray)
+    # (帧号, 显示尺寸的 RGB ndarray, seek 世代): 世代用于丢弃跳转前已排队的旧帧
+    frame_ready = Signal(int, object, int)
     open_failed = Signal(str)
     playback_ended = Signal()
     capture_info = Signal(object)       # 实际生效的后端 / 硬件加速状态
@@ -512,6 +533,7 @@ class Decoder(QThread):
         self._base_index = 0
         self._next_index = 0
         self._in_flight = 0
+        self._epoch = 0               # 每次 seek 递增, 用于让 GUI 丢弃过期帧
 
     def set_display_size(self, w, h):
         with QMutexLocker(self._mutex):
@@ -530,6 +552,11 @@ class Decoder(QThread):
             self._next_index = self._seek
             self._base_index = self._seek
             self._start_clock = True
+            self._epoch += 1
+
+    def epoch(self):
+        with QMutexLocker(self._mutex):
+            return self._epoch
 
     def ack(self):
         with QMutexLocker(self._mutex):
@@ -549,7 +576,8 @@ class Decoder(QThread):
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         with QMutexLocker(self._mutex):
             self._in_flight += 1
-        self.frame_ready.emit(idx, rgb)
+            epoch = self._epoch
+        self.frame_ready.emit(idx, rgb, epoch)
 
     def run(self):
         clock = QElapsedTimer()
@@ -576,8 +604,15 @@ class Decoder(QThread):
                     self._start_clock = False
 
                 if seek is not None:
+                    # 跳转后必须重置墙钟: 否则播放中的 target 仍按「从加载起累计的时间」
+                    # 计算, 下一轮会把刚跳到的位置立刻拉回旧时钟对应的帧。
+                    if start_clock:
+                        clock.restart()
                     cap.set(cv2.CAP_PROP_POS_FRAMES, seek)
                     ok, frame = cap.read()
+                    with QMutexLocker(self._mutex):
+                        # 已读到第 seek 帧, 下一帧应从 seek+1 开始, 避免帧号与画面错位
+                        self._next_index = seek + 1 if ok else seek
                     if ok:
                         self._emit(seek, frame, disp)
                     continue
@@ -635,14 +670,26 @@ class DropListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DropOnly)
+        # DragDrop: 既能接收外部文件拖入, 也能把选中素材拖到地图窗口的轨迹列表
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.CopyAction)
+        self.setDragDropOverwriteMode(False)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setAlternatingRowColors(True)
+
+    def mimeData(self, items):
+        """拖动时把选中素材的完整路径写进自定义 MIME, 供地图轨迹列表识别。"""
+        md = super().mimeData(items)
+        paths = [it.data(Qt.UserRole) for it in items if it.data(Qt.UserRole)]
+        if paths:
+            md.setData(MIME_MAP_TRACKS, '\n'.join(paths).encode('utf-8'))
+        return md
 
     def _accept(self, event):
         data = event.mimeData()
         if data is not None and data.hasUrls():
-            event.acceptProposedAction()
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
             return True
         event.ignore()
         return False
@@ -662,6 +709,69 @@ class DropListWidget(QListWidget):
         if paths:
             self.files_dropped.emit(paths)
         event.acceptProposedAction()
+
+
+class TrackLoadDialog(QDialog):
+    """加载多条地图轨迹时的进度提示框(带进度条, 逐条刷新事件循环防假死)。"""
+
+    def __init__(self, total, parent=None):
+        super().__init__(parent)
+        self.total = max(1, int(total))
+        self._finished = False
+        self.setWindowTitle(T('map_loading_title'))
+        self.setWindowModality(Qt.WindowModal)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.setFixedWidth(420)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        self.label = QLabel(T('map_loading_tracks', i=0, n=self.total, name=''))
+        self.label.setWordWrap(True)
+        self.bar = QProgressBar(self)
+        self.bar.setRange(0, self.total + 1)
+        self.bar.setValue(0)
+        self.bar.setFormat('%v / %m')
+        self.bar.setTextVisible(True)
+        lay.addWidget(self.label)
+        lay.addWidget(self.bar)
+
+    def reject(self):
+        # 加载中按 Esc 不关闭提示框, 由 finish() 统一关闭
+        if self._finished:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._finished:
+            super().closeEvent(event)
+        else:
+            event.ignore()
+
+    def show_loading(self):
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is not None:
+            geo = parent.frameGeometry()
+            self.move(geo.center().x() - self.width() // 2,
+                      geo.center().y() - self.height() // 2)
+        self.show()
+        self.raise_()
+        QApplication.processEvents()
+
+    def set_progress(self, step, text=None):
+        if text is not None and text != self.label.text():
+            self.label.setText(text)
+        v = max(0, min(int(step), self.bar.maximum()))
+        if self.bar.value() != v:
+            self.bar.setValue(v)
+        QApplication.processEvents()
+
+    def finish(self):
+        if self._finished:
+            return
+        self._finished = True
+        self.close()
+        self.deleteLater()
+        QApplication.processEvents()
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +797,22 @@ class MainWindow(QMainWindow):
         self.decoder = None
         self.playing = False
         self.slider_was_playing = False
+        self._pending_seek = None     # 最近一次跳转的目标帧(用于忽略排队中的旧帧)
+        self._map_dlg = None              # 非模态轨迹地图窗口(与播放器双向联动)
+        self._map_tracks = []            # 地图窗口中正在显示的轨迹集合(内容与 _map_dlg._tracks 一致)
+        self._map_follow_video = True    # 兼容标记: True=单轨迹; False=轨迹集合
+        self._map_removed = set()        # 右键移除过的视频, 避免在按播放时立刻被自动追加回来
+        self._map_scrub_was_playing = False  # 拖动地图进度条前是否在播放
+        self._map_loading = False        # 正在加载多条地图轨迹(防重入)
+        self._map_keep_view = False      # 地图选中轨迹切视频时保持缩放/中心不重置
+        self._video_fullscreen = False   # 视频全屏播放模式
+        self._fullscreen_was_maximized = False
+        # 全屏播放时的极简地图: 记录进入全屏前的地图状态以便退出时恢复
+        self._fs_map_saved = False
+        self._fs_map_auto = False
+        self._fs_map_prev_minimal = False
+        self._fs_map_prev_size = None
+        self._fs_map_prev_geo = None
         self.decode_mode = 'auto'
         self._track_path_custom = False   # 轨迹保存路径是否被用户手动改过
         self._capture_info = None
@@ -725,6 +851,14 @@ class MainWindow(QMainWindow):
             name = dict(zip(LANGS, LANGUAGE_NAMES))[lang]
             self.statusBar().showMessage(T('status_lang', name=name))
 
+    def eventFilter(self, obj, event):
+        """播放画面双击切换全屏(鼠标移到画面外不会触发)。"""
+        if obj is self.video_label and event.type() == QEvent.MouseButtonDblClick:
+            if event.button() == Qt.LeftButton:
+                self.toggle_video_fullscreen()
+                return True
+        return super().eventFilter(obj, event)
+
     def retranslate_ui(self):
         for widget, setter, key in self._translatables:
             getattr(widget, setter)(T(key))
@@ -749,6 +883,13 @@ class MainWindow(QMainWindow):
         for code, act in self._lang_actions.items():
             act.setChecked(code == current_language())
         self.play_btn.setText(T('btn_pause') if self.playing else T('btn_play'))
+        self.video_label.setToolTip(T('video_dblclick_tip'))
+        self._update_fullscreen_btn()
+        if self._map_dlg is not None:
+            try:
+                self._map_dlg.retranslate()
+            except RuntimeError:
+                self._map_dlg = None
         if self.last_pixmap is None:
             self.video_label.setText(T('video_idle'))
         else:
@@ -792,6 +933,8 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
+        self._central = central
+        self._root_layout = root
 
         # --- 当前文件路径 ---
         file_box = QGroupBox()
@@ -826,6 +969,7 @@ class MainWindow(QMainWindow):
         self.file_list = DropListWidget()
         self.file_list.files_dropped.connect(self.add_files)
         self.file_list.itemClicked.connect(self.on_list_item_clicked)
+        self.file_list.itemDoubleClicked.connect(self.on_list_item_dblclicked)
         self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.file_list.customContextMenuRequested.connect(self.list_menu)
         lv.addWidget(self.file_list, 1)
@@ -844,6 +988,10 @@ class MainWindow(QMainWindow):
         hb.addWidget(btn_add)
         hb.addWidget(btn_clear)
         lv.addLayout(hb)
+        self.track_map_btn = QPushButton()
+        self._txt(self.track_map_btn, 'track_btn_map')
+        self.track_map_btn.clicked.connect(self.open_track_map)
+        lv.addWidget(self.track_map_btn)
         btn_loc = QPushButton()
         self._txt(btn_loc, 'btn_open_location')
         btn_loc.clicked.connect(self.open_file_location)
@@ -860,6 +1008,9 @@ class MainWindow(QMainWindow):
         self.video_label.setMinimumSize(640, 360)
         self.video_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.video_label.setStyleSheet('background:#1b1b1b; color:#888; border:1px solid #444;')
+        self.video_label.setToolTip(T('video_dblclick_tip'))
+        # 双击播放画面: 进入/退出全屏播放(全屏下再次双击退出)
+        self.video_label.installEventFilter(self)
         right.addWidget(self.video_label, 1)
 
         ctrl = QHBoxLayout()
@@ -878,13 +1029,19 @@ class MainWindow(QMainWindow):
         self.slider.sliderPressed.connect(self.on_slider_pressed)
         self.slider.sliderMoved.connect(self.on_slider_moved)
         self.slider.sliderReleased.connect(self.on_slider_released)
+        self.slider.valueChanged.connect(self.on_slider_value_changed)
         self.time_label = QLabel('00:00:00.000 / 00:00:00.000')
         self.time_label.setMinimumWidth(200)
+        self.fullscreen_btn = QPushButton()
+        self._txt(self.fullscreen_btn, 'btn_fullscreen')
+        self.fullscreen_btn.setMinimumWidth(110)
+        self.fullscreen_btn.clicked.connect(self.toggle_video_fullscreen)
         ctrl.addWidget(self.play_btn)
         ctrl.addWidget(btn_prev)
         ctrl.addWidget(btn_next)
         ctrl.addWidget(self.slider, 1)
         ctrl.addWidget(self.time_label)
+        ctrl.addWidget(self.fullscreen_btn)
         right.addLayout(ctrl)
 
         # --- 解码方式(软/硬解码) ---
@@ -1008,6 +1165,14 @@ class MainWindow(QMainWindow):
         self._lbl_track_hemi = QLabel(); self._txt(self._lbl_track_hemi, 'track_hemi_hint')
         self._lbl_track_hemi.setStyleSheet('color:#777; font-size:11px;')
         self._lbl_track_hemi.setWordWrap(True)
+        self._lbl_track_mode = QLabel(); self._txt(self._lbl_track_mode, 'track_mode')
+        self.track_mode_combo = QComboBox()
+        self._combo(self.track_mode_combo,
+                    [('track_mode_merge', 'merge'), ('track_mode_separate', 'separate')])
+        self.track_batch_label = QLabel()
+        self._txt(self.track_batch_label, 'track_batch_hint')
+        self.track_batch_label.setStyleSheet('color:#777; font-size:11px;')
+        self.track_batch_label.setWordWrap(True)
 
         g3.addWidget(self._lbl_track_fmt, 0, 0)
         g3.addWidget(self.track_fmt_combo, 0, 1)
@@ -1017,14 +1182,27 @@ class MainWindow(QMainWindow):
         g3.addWidget(btn_track_browse, 1, 4)
         g3.addWidget(self._lbl_track_hemi, 2, 0, 1, 2)
         g3.addWidget(self.track_btn, 2, 2)
-        g3.addWidget(self.track_result_label, 2, 3, 1, 2)
+        g3.addWidget(self.track_result_label, 3, 2, 1, 3)
+        g3.addWidget(self._lbl_track_mode, 4, 0)
+        g3.addWidget(self.track_mode_combo, 4, 1)
+        g3.addWidget(self.track_batch_label, 4, 2, 1, 3)
         for c in (1, 2, 3, 4):
             g3.setColumnStretch(c, 1)
         root.addWidget(track_box)
 
+        # 视频全屏播放模式(隐藏的界面区块): 只保留播放画面与播放控制条
+        self._fs_hide_widgets = [
+            file_box, list_box, out_box, track_box,
+            self._lbl_decode, self.decode_combo, self.hw_label, self.info_label,
+        ]
+        self._fs_normal_margins = (12, 12, 12, 12)
+        self._fs_normal_spacing = 10
+        self._video_label_style = self.video_label.styleSheet()
+
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage(T('ready_status'))
         self.track_fmt_combo.currentIndexChanged.connect(self.on_track_fmt_changed)
+        self.track_mode_combo.currentIndexChanged.connect(self._on_track_mode_changed)
         self.on_fmt_changed()
         self._update_track_stat()
 
@@ -1044,6 +1222,9 @@ class MainWindow(QMainWindow):
         act_track = m_file.addAction(T('act_export_track'), self.export_track)
         act_track.setIcon(menu_icon('act_export_track'))
         self._menu_texts.append((act_track, 'act_export_track'))
+        act_view_map = m_file.addAction(T('act_view_map'), self.open_track_map)
+        act_view_map.setIcon(menu_icon('act_view_map'))
+        self._menu_texts.append((act_view_map, 'act_view_map'))
         m_file.addSeparator()
         act_exit = m_file.addAction(T('act_exit'), self.close)
         act_exit.setIcon(menu_icon('act_exit'))
@@ -1092,6 +1273,7 @@ class MainWindow(QMainWindow):
             'act_add_files': 'act_add_files', 'act_add_folder': 'act_add_folder',
             'act_exit': 'act_exit', 'act_author': 'act_author',
             'act_software': 'act_software', 'act_export_track': 'act_export_track',
+            'act_view_map': 'act_view_map',
             'act_switch_lang': 'act_switch_lang',
         }
 
@@ -1101,6 +1283,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step_frame(1))
         QShortcut(QKeySequence('E'), self, self.export_frame)
         QShortcut(QKeySequence(Qt.Key_Delete), self.file_list, self.remove_selected)
+        QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_video_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.exit_video_fullscreen)
 
     def _load_settings(self):
         d = self.settings.value('out_dir', '')
@@ -1116,6 +1300,8 @@ class MainWindow(QMainWindow):
         self.decode_combo.setCurrentIndex(max(0, self.decode_combo.findData(self.decode_mode)))
         self.track_fmt_combo.setCurrentIndex(
             max(0, self.track_fmt_combo.findData(self.settings.value('track_fmt', 'kml'))))
+        self.track_mode_combo.setCurrentIndex(
+            max(0, self.track_mode_combo.findData(self.settings.value('track_mode', 'merge'))))
         self.apply_language(self.settings.value('lang', DEFAULT_LANG), quiet=True)
         self._update_track_default_path()
 
@@ -1129,14 +1315,443 @@ class MainWindow(QMainWindow):
         self.settings.setValue('lang', current_language())
         self.settings.setValue('decode_mode', self.decode_mode)
         self.settings.setValue('track_fmt', self.track_fmt_combo.currentData())
+        self.settings.setValue('track_mode', self.track_mode_combo.currentData())
         self._save_file_list()
 
     def closeEvent(self, event):
         self._save_settings()
         self.pause()
+        self._close_map_dialog()
         if self.decoder is not None:
             self.decoder.stop()
         super().closeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # 主界面最大化/全屏/还原时, 重新摆放地图窗口, 避免遮挡播放画面
+        if event.type() == QEvent.Type.WindowStateChange:
+            if not self.isMinimized() and self._map_dlg is not None:
+                QTimer.singleShot(60, self._reposition_map_dialog)
+
+    def _reposition_map_dialog(self):
+        dlg = self._map_dialog_alive()
+        if dlg is not None and dlg.isVisible():
+            # 地图窗口处于全屏显示时不移动/缩放它
+            if getattr(dlg, 'is_fullscreen_map', lambda: False)():
+                return
+            self._place_map_dialog(dlg)
+
+    # ---------------- 视频全屏播放 ----------------
+    def _update_fullscreen_btn(self):
+        key = 'btn_fullscreen_exit' if self._video_fullscreen else 'btn_fullscreen'
+        text = T(key)
+        if self.fullscreen_btn.text() != text:
+            self.fullscreen_btn.setText(text)
+
+    def _set_video_fullscreen_ui(self, on):
+        """全屏时只保留播放画面与控制条, 其余界面区块隐藏。"""
+        if on:
+            self.menuBar().hide()
+            self.statusBar().hide()
+            for wdg in self._fs_hide_widgets:
+                wdg.hide()
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
+            self._root_layout.setSpacing(0)
+            self.video_label.setStyleSheet(
+                'background:#000; color:#888; border:none;')
+        else:
+            self.menuBar().show()
+            self.statusBar().show()
+            for wdg in self._fs_hide_widgets:
+                wdg.show()
+            m = self._fs_normal_margins
+            self._root_layout.setContentsMargins(*m)
+            self._root_layout.setSpacing(self._fs_normal_spacing)
+            self.video_label.setStyleSheet(self._video_label_style)
+
+    def enter_video_fullscreen(self):
+        if self._video_fullscreen:
+            return
+        if self.decoder is None:
+            QMessageBox.information(self, T('title_info'), T('msg_no_video'))
+            return
+        self._fullscreen_was_maximized = self.isMaximized()
+        self._video_fullscreen = True
+        self._set_video_fullscreen_ui(True)
+        self.showFullScreen()
+        self._update_fullscreen_btn()
+        if not self.playing:
+            self.play()
+        # 全屏播放: 自动打开轨迹窗口并进入极简模式(1/16 屏、右上角、适配当前轨迹)
+        self._fs_map_saved = False
+        self._prepare_fullscreen_map()
+        self._reposition_map_dialog()
+        QTimer.singleShot(0, self._reposition_map_dialog)
+        QTimer.singleShot(80, self._reposition_map_dialog)
+
+    def exit_video_fullscreen(self):
+        if not self._video_fullscreen:
+            return
+        self._video_fullscreen = False
+        self._set_video_fullscreen_ui(False)
+        self._update_fullscreen_btn()
+        if self._fullscreen_was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self._restore_map_after_fullscreen()
+        self._reposition_map_dialog()
+        QTimer.singleShot(0, self._reposition_map_dialog)
+        QTimer.singleShot(80, self._reposition_map_dialog)
+
+    def toggle_video_fullscreen(self):
+        if self._video_fullscreen:
+            self.exit_video_fullscreen()
+        else:
+            self.enter_video_fullscreen()
+
+    def _video_global_rect(self):
+        """播放画面(视频实际显示区域)的全局矩形, 用于评估遮挡面积。"""
+        lab = self.video_label
+        lw, lh = max(1, lab.width()), max(1, lab.height())
+        if self.last_pixmap is not None and not self.last_pixmap.isNull():
+            dw, dh = self.fit_display()
+        else:
+            dw, dh = lw, lh
+        origin = lab.mapToGlobal(QPoint(0, 0))
+        return QRect(origin.x() + (lw - dw) // 2, origin.y() + (lh - dh) // 2,
+                     max(1, dw), max(1, dh))
+
+    def _ui_protected_rects(self):
+        """地图窗口摆放时要避开的主界面交互区: (全局矩形, 重叠权重)。
+
+        除了播放画面, 还必须避开「导出当前帧」按钮与导出设置区/播放控制条,
+        否则地图窗口会压在导出按钮上, 看起来像按钮变灰/不可点。
+        """
+        out = [(self._video_global_rect(), 100.0)]
+        try:
+            r = QRect(self.export_btn.mapToGlobal(QPoint(0, 0)),
+                       self.export_btn.size())
+            out.append((r.adjusted(-8, -8, 8, 8), 140.0))
+            box = self.export_btn.parentWidget()
+            if box is not None:
+                out.append((QRect(box.mapToGlobal(QPoint(0, 0)), box.size()), 30.0))
+            # 播放/暂停 + 逐帧 + 进度条所在的整条控制栏
+            a = self.play_btn.mapToGlobal(QPoint(0, 0))
+            b = self.time_label.mapToGlobal(
+                QPoint(self.time_label.width(), self.time_label.height()))
+            out.append((QRect(a, b).normalized().adjusted(-4, -4, 4, 4), 25.0))
+        except RuntimeError:
+            pass
+        return out
+
+    # ---------------- 全屏播放时的极简地图 ----------------
+    def _new_map_dialog(self, tracks, active=0):
+        """按轨迹集合创建非模态地图窗口并连接全部联动信号(不显示)。"""
+        base = self.settings.value('map_base', 'sat')
+        if base not in BASE_MODES:
+            base = 'sat'
+        active = max(0, min(int(active), len(tracks) - 1))
+        dlg = TrackMapDialog(tracks[active]['points'], name=tracks[active]['name'],
+                             base=base, parent=self, tracks=tracks)
+        dlg.set_active_track(active)
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+        # 明确非模态: 地图窗口打开时主界面(含导出按钮)保持可操作
+        dlg.setWindowModality(Qt.NonModal)
+        dlg.seekRequested.connect(self.seek_to_time)
+        dlg.playRequested.connect(self.toggle_play)
+        dlg.stepRequested.connect(self.step_frame)
+        dlg.frameSeekRequested.connect(self._on_map_frame_seek)
+        dlg.scrubStarted.connect(self._on_map_scrub_started)
+        dlg.scrubMoved.connect(self._on_map_scrub_moved)
+        dlg.scrubEnded.connect(self._on_map_scrub_ended)
+        # 单轨迹窗口也可能被刷新/拖拽成多轨迹, 因此始终连接
+        dlg.trackSelected.connect(self._on_map_track_selected)
+        dlg.tracksRemoved.connect(self._on_map_tracks_removed)
+        dlg.tracksDropped.connect(self._on_map_tracks_dropped)
+        dlg.finished.connect(lambda _r, d=dlg: self._on_map_closed(d))
+        return dlg
+
+    def _current_fullscreen_tracks(self):
+        """当前播放视频的轨迹(全屏自动开图用); 没有有效 GPS 时返回 None。"""
+        pts = self._map_points_now() if self.cues else []
+        if not pts:
+            return None
+        return [{'name': self._current_track_name(), 'points': pts,
+                 'video': self.video_path, 'srt': self.srt_path}]
+
+    def _focus_map_on_current_track(self, dlg):
+        """全屏时让地图激活轨迹/内容对应当前播放视频(必要时追加, 不关窗不重建)。"""
+        cur = self._map_video_key(self.video_path)
+        pts = self._map_points_now() if self.cues else []
+        tracks = list(self._map_tracks)
+        idx = -1
+        for i, t in enumerate(tracks):
+            if cur and self._map_video_key(t.get('video')) == cur:
+                idx = i
+                break
+        try:
+            if idx >= 0:
+                old = tracks[idx]
+                if pts and (pts != old.get('points')
+                            or self.srt_path != old.get('srt')):
+                    tracks[idx] = {'name': self._current_track_name(),
+                                   'points': pts, 'video': self.video_path,
+                                   'srt': self.srt_path}
+                    self._map_tracks = tracks
+                    dlg.sync_tracks(tracks, idx, refit=False)
+                elif old.get('points'):
+                    dlg.set_active_track(idx, refit=False)
+            elif pts:
+                tracks.append({'name': self._current_track_name(), 'points': pts,
+                               'video': self.video_path, 'srt': self.srt_path})
+                self._map_tracks = tracks
+                self._map_follow_video = len(tracks) >= 2
+                dlg.sync_tracks(tracks, len(tracks) - 1, refit=False)
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._refresh_map_highlight()
+        self._sync_map_playback()
+        self._sync_map_position()
+
+    def _place_map_fullscreen_mini(self, dlg):
+        """全屏极简地图: 显示面积约为屏幕的 1/16(宽高各约 1/4), 置于屏幕右上角。"""
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None:
+            return
+        avail = scr.availableGeometry()
+        gap = 12
+        try:
+            fw = max(0, dlg.frameGeometry().width() - dlg.width())
+            fh = max(0, dlg.frameGeometry().height() - dlg.height())
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        tw = max(1, int(round(avail.width() / 4.0)))
+        th = max(1, int(round(avail.height() / 4.0)))
+        max_w = max(1, avail.width() - 2 * gap - fw)
+        max_h = max(1, avail.height() - 2 * gap - fh)
+        w = max(dlg.minimumWidth(), min(tw - fw, max_w))
+        h = max(dlg.minimumHeight(), min(th - fh, max_h))
+        dlg.resize(max(1, int(w)), max(1, int(h)))
+        fg = dlg.frameGeometry()
+        x = avail.left() + avail.width() - gap - fg.width()
+        y = avail.top() + gap
+        dlg.move(max(avail.left(), x), max(avail.top(), y))
+
+    def _apply_fullscreen_mini(self, dlg):
+        """切换到极简模式并把地图视野适配到当前轨迹, 再放到屏幕右上角。"""
+        try:
+            dlg.set_minimal(True)
+            dlg.view.fit_track()
+            dlg.view._fitted = True
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._place_map_fullscreen_mini(dlg)
+
+    def _prepare_fullscreen_map(self):
+        """进入视频全屏: 自动打开轨迹窗口并进入极简模式(当前轨迹/1/16 屏/右上角)。"""
+        dlg = self._map_dialog_alive()
+        if dlg is not None:
+            try:
+                if getattr(dlg, 'is_fullscreen_map', lambda: False)():
+                    # 地图正在全屏显示时进入视频全屏: 先退出地图全屏再记录原状态
+                    dlg.set_fullscreen(False)
+            except RuntimeError:
+                self._map_dlg = None
+                dlg = None
+        if not self._fs_map_saved:
+            self._fs_map_saved = True
+            if dlg is None:
+                self._fs_map_auto = True
+                self._fs_map_prev_minimal = False
+                self._fs_map_prev_size = None
+                self._fs_map_prev_geo = None
+            else:
+                self._fs_map_auto = False
+                self._fs_map_prev_minimal = dlg.is_minimal()
+                self._fs_map_prev_size = dlg.size()
+                self._fs_map_prev_geo = QRect(dlg.geometry())
+        if dlg is None:
+            tracks = self._current_fullscreen_tracks()
+            if not tracks:
+                return None
+            dlg = self._new_map_dialog(tracks, 0)
+            self._map_dlg = dlg
+            self._map_tracks = tracks
+            self._map_follow_video = False
+            self._map_removed.clear()
+            if self._fs_map_prev_size is None:
+                self._fs_map_prev_size = dlg.size()
+            dlg.set_minimal(True)
+            dlg.view.fit_track()
+            dlg.view._fitted = True
+            dlg.show()
+            self._refresh_map_highlight()
+            self._sync_map_playback()
+            if self.decoder is not None and self.frame_index >= 0:
+                dlg.set_position(self.current_time_ms())
+            else:
+                dlg.set_position(None)
+            self._place_map_fullscreen_mini(dlg)
+        else:
+            self._focus_map_on_current_track(dlg)
+            self._apply_fullscreen_mini(dlg)
+        return dlg
+
+    def _restore_map_after_fullscreen(self):
+        """退出视频全屏: 恢复进入全屏前的地图模式与尺寸(随后由摆放逻辑重新定位)。"""
+        if not getattr(self, '_fs_map_saved', False):
+            return
+        prev_min = self._fs_map_prev_minimal
+        prev_size = self._fs_map_prev_size
+        self._fs_map_saved = False
+        self._fs_map_auto = False
+        self._fs_map_prev_geo = None
+        dlg = self._map_dialog_alive()
+        if dlg is None:
+            return
+        try:
+            if not prev_min and dlg.is_minimal():
+                dlg.set_minimal(False)
+            if prev_size is not None:
+                w = max(dlg.minimumWidth(), int(prev_size.width()))
+                h = max(dlg.minimumHeight(), int(prev_size.height()))
+                dlg.resize(w, h)
+        except RuntimeError:
+            self._map_dlg = None
+
+    def _place_map_top_right(self, dlg):
+        """视频全屏播放时：轨迹窗口自动移到屏幕右上角。"""
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None:
+            return ''
+        avail = scr.availableGeometry()
+        gap = 12
+        fw = max(0, dlg.frameGeometry().width() - dlg.width())
+        fh = max(0, dlg.frameGeometry().height() - dlg.height())
+        max_w = max(1, avail.width() - 2 * gap - fw)
+        max_h = max(1, avail.height() - 2 * gap - fh)
+        w = max(dlg.minimumWidth(), dlg.width())
+        h = max(dlg.minimumHeight(), dlg.height())
+        if w > max_w:
+            w = min(max_w, avail.width())
+        if h > max_h:
+            h = min(max_h, avail.height())
+        w = max(1, min(w, avail.width()))
+        h = max(1, min(h, avail.height()))
+        dlg.resize(w, h)
+        fg = dlg.frameGeometry()
+        x = avail.left() + avail.width() - gap - fg.width()
+        y = avail.top() + gap
+        x = max(avail.left(), x)
+        y = max(avail.top(), y)
+        dlg.move(x, y)
+        return 'top_right'
+
+    def _place_map_dialog(self, dlg):
+        """摆放地图窗口: 主界面旁边有空位就贴着放(完全不遮挡);
+
+        主界面最大化/全屏占满屏幕时, 在屏幕范围里挑选与播放画面、导出按钮、
+        导出设置区、播放控制条重叠面积最小的尺寸与位置, 尽量不挡住交互控件。
+        视频全屏播放模式下固定移到屏幕右上角。
+        """
+        if getattr(dlg, 'is_fullscreen_map', lambda: False)():
+            return ''
+        if getattr(self, '_video_fullscreen', False):
+            return self._place_map_top_right(dlg)
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None:
+            return ''
+        avail = scr.availableGeometry()
+        main_geo = self.frameGeometry()
+        want = dlg.size()
+        min_w = min(dlg.minimumWidth(), avail.width())
+        min_h = min(dlg.minimumHeight(), avail.height())
+        ww = max(min_w, min(want.width(), avail.width()))
+        hh = max(min_h, min(want.height(), avail.height()))
+        if ww > avail.width():
+            ww = avail.width()
+        if hh > avail.height():
+            hh = avail.height()
+        gap = 8
+
+        # 1) 主窗口四周的空位: 右 / 左 / 下 / 上, 放得下就完全不遮挡主界面
+        regions = [
+            ('right', QRect(main_geo.right() + 1 + gap, avail.top(),
+                            avail.right() + 1 - (main_geo.right() + 1 + gap), avail.height())),
+            ('left', QRect(avail.left(), avail.top(),
+                           main_geo.left() - gap - avail.left(), avail.height())),
+            ('bottom', QRect(avail.left(), main_geo.bottom() + 1 + gap,
+                             avail.width(), avail.bottom() + 1 - (main_geo.bottom() + 1 + gap))),
+            ('top', QRect(avail.left(), avail.top(),
+                          avail.width(), main_geo.top() - gap - avail.top())),
+        ]
+        for side, rg in regions:
+            if rg.width() >= min_w and rg.height() >= min_h:
+                w = min(ww, rg.width())
+                h = min(hh, rg.height())
+                if side in ('right', 'left'):
+                    x = rg.left() if side == 'right' else rg.right() + 1 - w
+                    y = max(rg.top(), min(main_geo.top(), rg.bottom() + 1 - h))
+                else:
+                    y = rg.top() if side == 'bottom' else rg.bottom() + 1 - h
+                    x = max(rg.left(), min(main_geo.left(), rg.right() + 1 - w))
+                dlg.resize(w, h)
+                dlg.move(x, y)
+                return 'side'
+
+        # 2) 主窗口占满屏幕(最大化/全屏): 选与关键交互区重叠最少的尺寸和位置
+        protected = self._ui_protected_rects()
+        sizes = []
+        for frac in (1.0, 0.62, 0.0):
+            if frac == 1.0:
+                w = ww
+            elif frac == 0.0:
+                w = min_w
+            else:
+                w = int(round(ww * frac))
+            w = max(min_w, min(ww, w))
+            h = int(round(w * hh / float(ww))) if ww > 0 else hh
+            h = max(min_h, min(hh, h))
+            w = min(w, avail.width())
+            h = min(h, avail.height())
+            if (w, h) not in sizes:
+                sizes.append((w, h))
+        # 再补几个不受原始比例约束的尺寸(最矮/最窄/最小), 更容易塞进
+        # 「播放画面与导出按钮之间」的空档而完全不压住导出按钮
+        for cand_size in ((min_w, min_h), (ww, min_h), (min_w, hh)):
+            if cand_size not in sizes:
+                sizes.append(cand_size)
+        best = None
+        for w, h in sizes:
+            spanx = max(0, avail.width() - w)
+            spany = max(0, avail.height() - h)
+            xs = [avail.left() + int(round(spanx * f))
+                  for f in (1.0, 0.0, 0.5, 0.25, 0.75)]
+            ys = [avail.top() + int(round(spany * f))
+                  for f in (0.5, 1.0, 0.0, 0.25, 0.75)]
+            for y in ys:
+                for x in xs:
+                    cand = QRect(x, y, w, h)
+                    score = 0.0
+                    for rect, weight in protected:
+                        ov = cand.intersected(rect)
+                        if not ov.isEmpty():
+                            score += ov.width() * ov.height() * weight
+                    ov_m = cand.intersected(main_geo)
+                    if not ov_m.isEmpty():
+                        score += ov_m.width() * ov_m.height() * 0.35
+                    score -= w * h * 0.02
+                    if best is None or score < best[0]:
+                        best = (score, cand)
+        if best is not None:
+            dlg.resize(best[1].width(), best[1].height())
+            dlg.move(best[1].left(), best[1].top())
+            return 'overlay'
+        return ''
 
     def fit_display(self):
         """按视频宽高比算出实际显示尺寸, 且不超过源分辨率(不放大)。"""
@@ -1194,6 +1809,7 @@ class MainWindow(QMainWindow):
                 self.load_srt(p)
                 srt_loaded = p
         self._save_file_list()
+        self._refresh_map_highlight()     # 新增项也要带上「已在地图中」高亮
         if added and not self.video_path:
             first = self.file_list.item(0)
             self.file_list.setCurrentItem(first)
@@ -1204,8 +1820,39 @@ class MainWindow(QMainWindow):
         return added, srt_loaded
 
     def on_list_item_clicked(self, item):
-        if item is not None:
-            self.load_video(item.data(Qt.UserRole))
+        if item is None:
+            return
+        # Ctrl / Shift 点击用于多选(批量导出/多轨迹地图), 此时不要切换当前视频
+        if QApplication.keyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+            return
+        self.load_video(item.data(Qt.UserRole))
+
+    def on_list_item_dblclicked(self, item):
+        """双击素材: 打开轨迹地图窗口并开始播放该视频。
+
+        双击只针对这一条素材: 把选择收敛为它, 保证地图内容对应双击的视频;
+        若轨迹窗口已打开则原地刷新为这条轨迹。
+        """
+        if item is None:
+            return
+        path = item.data(Qt.UserRole) or ''
+        if not path or not os.path.isfile(path):
+            return
+        sel = self.file_list.selectedItems()
+        if len(sel) != 1 or sel[0] is not item or self.file_list.currentItem() is not item:
+            self.file_list.blockSignals(True)
+            self.file_list.clearSelection()
+            self.file_list.setCurrentItem(item)
+            item.setSelected(True)
+            self.file_list.blockSignals(False)
+        cur = os.path.normcase(os.path.abspath(self.video_path)) if self.video_path else ''
+        if cur != os.path.normcase(os.path.abspath(path)):
+            self.load_video(path)
+        if self.decoder is None:
+            return
+        self.open_track_map()
+        if self.decoder is not None:
+            self.play()
 
     def choose_files(self):
         """显式使用 ExistingFiles 模式, 保证一次可框选/多选多个视频加入列表。"""
@@ -1226,10 +1873,29 @@ class MainWindow(QMainWindow):
         for it in list(self.file_list.selectedItems()):
             self.file_list.takeItem(self.file_list.row(it))
         self._save_file_list()
+        self._refresh_map_highlight()
 
     def clear_files(self):
         self.file_list.clear()
         self._save_file_list()
+        self._clear_map_tracks()
+        self._refresh_map_highlight()
+
+    def _clear_map_tracks(self):
+        """清空素材列表时同步清空地图窗口的地图轨迹列表(窗口保持打开)。"""
+        self._map_tracks = []
+        self._map_follow_video = False
+        self._map_removed.clear()
+        dlg = self._map_dialog_alive()
+        if dlg is None:
+            return
+        try:
+            dlg.sync_tracks([], 0)
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._sync_map_playback()
+        self._sync_map_position()
 
     def list_menu(self, pos):
         menu = QMenu(self)
@@ -1285,7 +1951,41 @@ class MainWindow(QMainWindow):
             it.setForeground(Qt.darkCyan if same else Qt.black)
         it = self._find_item(cur) if cur else None
         if it is not None:
-            self.file_list.setCurrentItem(it)
+            # NoUpdate: 只移动当前项光标, 不清空/改变多选集合
+            self.file_list.setCurrentItem(it, QItemSelectionModel.NoUpdate)
+        self._refresh_map_highlight()
+
+    def _refresh_map_highlight(self):
+        """素材列表里高亮「已被添加到地图页面」的轨迹(底色)。
+
+        与 mark_current_item() 的加粗/深青色文字(当前播放项)分用不同的视觉通道,
+        因此两者可叠加而不互相覆盖; 当前视频对应的轨迹底色更深一些。
+        """
+        mapped = {os.path.normcase(os.path.abspath(t['video']))
+                  for t in self._map_tracks if t.get('video')}
+        # 更深底色 = 地图里当前激活的那条轨迹(单轨迹跟随模式即当前视频)
+        active = ''
+        dlg = self._map_dialog_alive()
+        if dlg is not None and self._map_tracks:
+            try:
+                idx = dlg.current_track_index()
+                if 0 <= idx < len(self._map_tracks):
+                    v = self._map_tracks[idx].get('video')
+                    active = os.path.normcase(os.path.abspath(v)) if v else ''
+            except RuntimeError:
+                pass
+        cur = active or (os.path.normcase(os.path.abspath(self.video_path))
+                         if self.video_path else '')
+        for i in range(self.file_list.count()):
+            it = self.file_list.item(i)
+            p = it.data(Qt.UserRole) or ''
+            key = os.path.normcase(os.path.abspath(p)) if p else ''
+            if key and key in mapped:
+                it.setBackground(QBrush(QColor('#a9d8ff' if key == cur else '#d8ecff')))
+                it.setToolTip(p + T('map_added_tip'))
+            else:
+                it.setBackground(QBrush())
+                it.setToolTip(p)
 
     # ---------------- 文件加载 ----------------
     def choose_mov(self):
@@ -1360,10 +2060,13 @@ class MainWindow(QMainWindow):
             self._save_file_list()
 
         self.video_path = path
+        # 切换视频后重新允许该素材的轨迹被自动追加(右键移除的暂缓只针对当次停留)
+        self._map_removed.discard(self._map_video_key(path))
         self.fps = float(fps)
         self.frame_count = max(1, count)
         self.frame_width, self.frame_height = vw, vh
         self.frame_index = -1
+        self._pending_seek = None
         self.last_pixmap = None
         self.slider.setRange(0, self.frame_count - 1)
         self.mov_edit.setText(path)
@@ -1378,7 +2081,7 @@ class MainWindow(QMainWindow):
         self.decoder.capture_info.connect(self.on_capture_info)
         self.on_capture_info(info)
         self.decoder.start()
-        self.decoder.seek(0)
+        self.request_seek(0)
 
         srt = self.find_same_name_srt(path)
         if srt:
@@ -1388,10 +2091,12 @@ class MainWindow(QMainWindow):
             self.cues = []
             self.srt_edit.setText('')
             self.srt_edit.setPlaceholderText(T('ph_srt_missing'))
+            self._refresh_map_track()     # 已打开的地图窗口切到「无轨迹」状态
         self.mark_current_item()
         self.update_name_preview()
         self._update_track_default_path()
         self._update_track_stat()
+        self._sync_map_playback()
         hw_text = T('hw_on') if hw and hw > 0 else T('hw_off')
         dw, dh = self.fit_display()
         self.statusBar().showMessage(T(
@@ -1414,8 +2119,21 @@ class MainWindow(QMainWindow):
         self.update_info()
         self._update_track_default_path()
         self._update_track_stat()
+        self._refresh_map_track()         # 换字幕即换轨迹: 地图窗口原地同步, 不关闭
 
     # ---------------- 播放 ----------------
+    def request_seek(self, frame):
+        """所有跳转(主界面/地图进度条/轨迹点/逐帧)的统一入口。
+
+        记录目标帧, 使 seek 之前已排队但尚未被 GUI 消费的旧帧不再回写
+        frame_index / 进度条 / 地图蓝点, 避免「跳了又弹回去」。
+        """
+        if self.decoder is None or self.frame_count <= 0:
+            return
+        frame = max(0, min(int(frame), self.frame_count - 1))
+        self._pending_seek = frame
+        self.decoder.seek(frame)
+
     def toggle_play(self):
         if self.playing:
             self.pause()
@@ -1426,30 +2144,48 @@ class MainWindow(QMainWindow):
         if self.decoder is None:
             QMessageBox.information(self, T('title_info'), T('msg_no_video'))
             return
-        if self.frame_index >= self.frame_count - 1:
-            self.decoder.seek(0)
+        # 播放的轨迹尚未加入地图时自动追加(右键移除过的会暂缓, 直到切换视频/显式刷新)
+        if self._map_dialog_alive() is not None:
+            self._auto_add_current_track()
+        # 目标位置已由 request_seek 指定时, 不要用尚未刷新的旧 frame_index 再 seek(0)
+        if self._pending_seek is None and self.frame_index >= self.frame_count - 1:
+            self.request_seek(0)
         self.playing = True
         self.decoder.set_playing(True)
         self.play_btn.setText(T('btn_pause'))
+        self._sync_map_playback()
 
     def pause(self):
         if self.decoder is not None:
             self.decoder.set_playing(False)
         self.playing = False
         self.play_btn.setText(T('btn_play'))
+        self._sync_map_playback()
 
     def step_frame(self, delta):
         self.pause()
-        if self.decoder is not None:
-            self.decoder.seek(self.frame_index + delta)
+        self.request_seek(self.frame_index + delta)
 
     def on_slider_pressed(self):
         self.slider_was_playing = self.playing
         self.pause()
 
     def on_slider_moved(self, pos):
-        if self.decoder is not None:
-            self.decoder.seek(pos)
+        # 拖动时的实际跳转统一由 valueChanged 处理; 这里不重复 seek,
+        # 避免 sliderMoved/valueChanged 各发一次 seek 造成多余解码与抖动。
+        pass
+
+    def on_slider_value_changed(self, value):
+        """进度条值变化即跳转: 覆盖拖动、点击滑轨、键盘等所有触发方式。
+
+        程序回写进度条时已 blockSignals, 不会反向触发跳转。
+        """
+        value = int(value)
+        if (self.decoder is None or self.frame_count <= 0 or self.frame_index < 0
+                or value == self._pending_seek or (self._pending_seek is None
+                                                   and value == self.frame_index)):
+            return
+        self.request_seek(value)
 
     def on_slider_released(self):
         if self.slider_was_playing:
@@ -1463,15 +2199,26 @@ class MainWindow(QMainWindow):
         self.pause()
         self.statusBar().showMessage(T('status_ended'))
 
-    def on_frame_ready(self, idx, rgb):
+    def on_frame_ready(self, idx, rgb, epoch=-1):
         if self.decoder is None:
             return
+        # 跳转前已 emit 但还在事件队列里的旧帧: 直接丢弃, 否则会把 UI 拉回旧位置
+        if epoch >= 0 and epoch != self.decoder.epoch():
+            self.decoder.ack()
+            return
+        pending = self._pending_seek
+        if pending is not None:
+            if idx < pending:
+                self.decoder.ack()
+                return
+            self._pending_seek = None
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
         self.last_pixmap = QPixmap.fromImage(qimg)
         self.video_label.setPixmap(self.last_pixmap)
         self.frame_index = idx
         self.update_position_ui()
+        self._sync_map_position()
         self.decoder.ack()
 
     def current_time_ms(self):
@@ -1488,6 +2235,7 @@ class MainWindow(QMainWindow):
         self.slider.blockSignals(False)
         self.update_name_preview()
         self.update_info()
+        self._sync_map_playback()
 
     def update_info(self):
         t = self.current_time_ms()
@@ -1594,6 +2342,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue('track_fmt', self.track_fmt_combo.currentData())
         self._update_track_default_path()
 
+    def _on_track_mode_changed(self):
+        self.settings.setValue('track_mode', self.track_mode_combo.currentData())
+
     def choose_track_path(self):
         path, _ = QFileDialog.getSaveFileName(
             self, T('dlg_track_title'), self.track_path_edit.text(),
@@ -1603,6 +2354,52 @@ class MainWindow(QMainWindow):
             self.track_path_edit.setText(path)
 
     def export_track(self):
+        """导出 GPS 轨迹: 单素材走原逻辑, 多选素材按「合并/分别」批量导出。"""
+        paths = self._selected_video_paths()
+        if len(paths) >= 2:
+            self._export_track_batch(paths)
+        else:
+            self._export_track_single()
+
+    def _export_track_path(self, fmt):
+        """取导出路径并确保扩展名与当前格式一致。"""
+        path = self.track_path_edit.text().strip()
+        if not path:
+            self._track_path_custom = False
+            self._update_track_default_path()
+            path = self.track_path_edit.text().strip()
+        stem, ext = os.path.splitext(path)
+        if ext.lower() != '.' + fmt:
+            path = (stem or path) + '.' + fmt
+            self.track_path_edit.setText(path)
+        return path
+
+    def _export_track_batch(self, paths):
+        segs = self._track_segments(paths)
+        if not segs:
+            QMessageBox.information(self, T('title_info'), T('track_no_points'))
+            return
+        fmt = self.track_fmt_combo.currentData() or 'kml'
+        path = self._export_track_path(fmt)
+        segments = [(s['name'], s['points']) for s in segs]
+        try:
+            if self.track_mode_combo.currentData() == 'separate':
+                folder = os.path.dirname(os.path.abspath(path)) or os.getcwd()
+                total = 0
+                for nm, pts in segments:
+                    total += write_track(os.path.join(folder, nm + '.' + fmt), pts, nm, fmt)
+                msg = T('track_sep_ok', n=len(segments), p=total, d=folder)
+            else:
+                name = os.path.splitext(os.path.basename(path))[0] or 'DJI Flight Tracks'
+                total = write_tracks(path, segments, name, fmt)
+                msg = T('track_merge_ok', n=len(segments), p=total, path=path)
+        except Exception as e:
+            QMessageBox.critical(self, T('title_error'), T('track_fail', e=e))
+            return
+        self.track_result_label.setText(msg)
+        self.statusBar().showMessage(msg)
+
+    def _export_track_single(self):
         """从当前 SRT 的经纬度 + 时间码生成 KML / GPX (菜单与区块按钮共用)。"""
         if not self.cues:
             QMessageBox.information(self, T('title_info'), T('track_no_srt'))
@@ -1614,15 +2411,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, T('title_info'), T('track_no_points'))
             return
         fmt = self.track_fmt_combo.currentData() or 'kml'
-        path = self.track_path_edit.text().strip()
-        if not path:
-            self._track_path_custom = False
-            self._update_track_default_path()
-            path = self.track_path_edit.text().strip()
-        stem, ext = os.path.splitext(path)
-        if ext.lower() != '.' + fmt:
-            path = (stem or path) + '.' + fmt
-            self.track_path_edit.setText(path)
+        path = self._export_track_path(fmt)
         base = self.srt_path or self.video_path
         name = os.path.splitext(os.path.basename(base))[0] if base else 'DJI Flight Track'
         try:
@@ -1633,6 +2422,549 @@ class MainWindow(QMainWindow):
         msg = T('track_ok', n=n, path=path)
         self.track_result_label.setText(msg)
         self.statusBar().showMessage(msg)
+
+    # ---------------- 轨迹地图 <-> 播放器 双向联动 ----------------
+    def _close_map_dialog(self):
+        dlg, self._map_dlg = self._map_dlg, None
+        if dlg is not None:
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+
+    def _on_map_closed(self, dlg):
+        try:
+            self.settings.setValue('map_base', dlg.base_kind)
+        except RuntimeError:
+            pass
+        if self._map_dlg is dlg:
+            self._map_dlg = None
+            self._map_tracks = []
+            self._map_follow_video = True
+            self._map_removed.clear()
+            self._refresh_map_highlight()
+
+    def _map_dialog_alive(self):
+        """返回仍可用的地图窗口; 底层对象已销毁时清空引用并返回 None。"""
+        dlg = self._map_dlg
+        if dlg is None:
+            return None
+        try:
+            dlg.isVisible()
+            return dlg
+        except RuntimeError:
+            self._map_dlg = None
+            return None
+
+    def _map_points_now(self):
+        if not self.cues:
+            return []
+        ns = self.ns_combo.currentData() or 'N'
+        ew = self.ew_combo.currentData() or 'E'
+        return collect_points(self.cues, ns, ew)
+
+    def _current_track_name(self):
+        src = self.srt_path or self.video_path
+        return os.path.splitext(os.path.basename(src))[0] if src else ''
+
+    def _selected_video_paths(self):
+        """列表中选中的视频(可多选); 无选中时退回当前项/当前视频。"""
+        sel = self.file_list.selectedItems()
+        if sel:
+            return [it.data(Qt.UserRole) for it in sel if it.data(Qt.UserRole)]
+        cur = self.file_list.currentItem()
+        if cur is not None and cur.data(Qt.UserRole):
+            return [cur.data(Qt.UserRole)]
+        return [self.video_path] if self.video_path else []
+
+    def _track_segments(self, paths, progress=None, issues=None):
+        """读取多个视频各自同名 SRT 的轨迹: [{'name','points','video','srt'}]。
+
+        progress(index, total, name): 开始处理第 index 条时回调(用于进度提示框).
+        issues: 可选列表, 逐条收集未能加载轨迹的文件与原因 {'name','path','reason'}:
+          no_srt(未找到同名 SRT) / srt_unreadable(SRT 读取失败) /
+          bad_gps(GPS 位置异常, 如经纬度为 0 或越界) / no_gps(SRT 无 GPS 坐标).
+        """
+        ns = self.ns_combo.currentData() or 'N'
+        ew = self.ew_combo.currentData() or 'E'
+        out = []
+        total = len(paths)
+        for i, p in enumerate(paths):
+            if progress is not None:
+                progress(i, total, os.path.splitext(os.path.basename(p))[0])
+            srt = self.find_same_name_srt(p)
+            if not srt:
+                if issues is not None:
+                    issues.append({'name': os.path.basename(p), 'path': p,
+                                   'reason': 'no_srt'})
+                continue
+            try:
+                cues = parse_srt(srt)
+            except Exception:
+                if issues is not None:
+                    issues.append({'name': os.path.basename(p), 'path': p,
+                                   'reason': 'srt_unreadable'})
+                continue
+            pts = collect_points(cues, ns, ew)
+            if not pts:
+                if issues is not None:
+                    reason = ('bad_gps' if any(getattr(c, 'bad_gps', False)
+                                               for c in cues) else 'no_gps')
+                    issues.append({'name': os.path.basename(p), 'path': p,
+                                   'reason': reason})
+                continue
+            out.append({'name': os.path.splitext(os.path.basename(srt))[0],
+                        'points': pts, 'video': p, 'srt': srt})
+        if progress is not None:
+            progress(total, total, '')
+        return out
+
+    def _active_track_index(self, default=0):
+        """多轨迹集合里与当前视频对应的索引; 未命中时返回地图当前的激活项。"""
+        cur = os.path.normcase(os.path.abspath(self.video_path)) if self.video_path else ''
+        for i, t in enumerate(self._map_tracks):
+            if cur and os.path.normcase(os.path.abspath(t['video'])) == cur:
+                return i
+        return default
+
+    @staticmethod
+    def _map_video_key(path):
+        return os.path.normcase(os.path.abspath(path)) if path else ''
+
+    def _map_track_matches_video(self, dlg=None):
+        """当前视频是否就是地图激活轨迹对应的视频(决定要不要显示蓝点)。"""
+        cur = self._map_video_key(self.video_path)
+        if not cur or not self._map_tracks:
+            return False
+        dlg = dlg if dlg is not None else self._map_dialog_alive()
+        idx = dlg.current_track_index() if dlg is not None else 0
+        if not (0 <= idx < len(self._map_tracks)):
+            return False
+        return self._map_video_key(self._map_tracks[idx].get('video')) == cur
+
+    def _sync_map_position(self):
+        """每显示一帧就把当前位置同步到地图窗口的蓝点; 视频与激活轨迹不符时清掉蓝点。"""
+        dlg = self._map_dialog_alive()
+        if dlg is None:
+            return
+        try:
+            if not dlg.isVisible():
+                return
+            if (self.decoder is not None and self.frame_index >= 0
+                    and self._map_track_matches_video(dlg)):
+                dlg.set_position(self.current_time_ms())
+            else:
+                dlg.set_position(None)
+        except RuntimeError:
+            self._map_dlg = None
+
+    def _auto_add_current_track(self, dlg=None):
+        """自动追加: 播放尚未加入地图的轨迹时, 把该轨迹加到地图轨迹列表末尾。
+
+        只追加、不替换、不删已有轨迹; 不改动当前视频与播放状态。右键移除过的
+        视频会暂缓自动追加(_map_removed), 直到用户切换视频/显式刷新/重新拖入。
+        """
+        dlg = dlg if dlg is not None else self._map_dialog_alive()
+        if dlg is None:
+            return False
+        cur = self._map_video_key(self.video_path)
+        if not cur or cur in self._map_removed or self._active_track_index(-1) >= 0:
+            return False
+        pts = self._map_points_now() if self.cues else []
+        if not pts:
+            return False
+        self._map_tracks.append({'name': self._current_track_name(), 'points': pts,
+                                 'video': self.video_path, 'srt': self.srt_path})
+        self._map_follow_video = len(self._map_tracks) >= 2
+        try:
+            dlg.sync_tracks(self._map_tracks, len(self._map_tracks) - 1)
+        except RuntimeError:
+            self._map_dlg = None
+            return False
+        self._refresh_map_highlight()
+        self._sync_map_playback()
+        self._sync_map_position()
+        self.statusBar().showMessage(T('map_auto_added', n=len(self._map_tracks)))
+        return True
+
+    def _refresh_map_track(self):
+        """切换视频/字幕时同步地图窗口(不关窗)。
+
+        内容同步政策(唯一数据源 = _map_tracks, 与地图窗口 _tracks 一致):
+          1. 首次打开 / 再次点「在地图中查看轨迹」: 按素材列表当前选择**替换**内容;
+          2. 切换视频/字幕时: 当前视频已在列表中就用最新 SRT 更新该条并设为激活;
+             不在列表中则**自动追加**到末尾(见 _auto_add_current_track), 绝不替换
+             或清空已有轨迹; 无 GPS 数据的视频保持列表内容不变;
+          3. 右键移除 / 从素材列表拖入: 显式的内容变更, 同样走 sync_tracks。
+        刷新期间下拉框与列表信号均被屏蔽, 杜绝「刷新 -> trackSelected ->
+        load_video -> 再刷新」的选择/刷新回环。
+        """
+        dlg = self._map_dialog_alive()
+        if dlg is None:
+            return
+        keep = getattr(self, '_map_keep_view', False)
+        try:
+            idx = self._active_track_index(-1)
+            if idx >= 0:
+                pts = self._map_points_now() if self.cues else []
+                old = self._map_tracks[idx]
+                if pts and (pts != old['points'] or self.srt_path != old.get('srt')):
+                    self._map_tracks[idx] = {'name': self._current_track_name(),
+                                              'points': pts, 'video': self.video_path,
+                                              'srt': self.srt_path}
+                    if keep:
+                        dlg.sync_tracks(self._map_tracks, idx, refit=False)
+                    else:
+                        dlg.sync_tracks(self._map_tracks, idx)
+                else:
+                    if keep:
+                        dlg.set_active_track(idx, refit=False)
+                    else:
+                        dlg.set_active_track(idx)
+            else:
+                self._auto_add_current_track(dlg)
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._refresh_map_highlight()
+        self._sync_map_playback()
+        self._sync_map_position()
+
+    def _on_map_tracks_removed(self, rows):
+        """地图轨迹列表右键移除: 从集合中删掉对应项并原地同步窗口。"""
+        dlg = self._map_dialog_alive()
+        if dlg is None or not self._map_tracks:
+            return
+        rows = sorted({int(r) for r in (rows or [])
+                       if 0 <= int(r) < len(self._map_tracks)})
+        if not rows:
+            return
+        removed = {self._map_video_key(self._map_tracks[r].get('video'))
+                   for r in rows}
+        removed.discard('')
+        self._map_removed.update(removed)
+        keep = [t for i, t in enumerate(self._map_tracks) if i not in set(rows)]
+        self._map_tracks = keep
+        self._map_follow_video = len(keep) >= 2
+        active = self._map_active_for(keep) if keep else 0
+        try:
+            dlg.sync_tracks(keep, active)
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._refresh_map_highlight()
+        self._sync_map_playback()
+        self._sync_map_position()
+        self.statusBar().showMessage(T('map_tracks_removed', n=len(rows), m=len(keep)))
+
+    def _on_map_tracks_dropped(self, paths):
+        """从素材列表拖到地图轨迹列表: 读各视频同名 SRT, 追加未加入过的轨迹。"""
+        dlg = self._map_dialog_alive()
+        if dlg is None:
+            return
+        existing = {self._map_video_key(t.get('video')) for t in self._map_tracks}
+        issues = []
+        all_segs = self._track_segments(paths, issues=issues)
+        segs = [s for s in all_segs
+                if self._map_video_key(s.get('video')) not in existing]
+        if not segs:
+            if issues:
+                self._report_track_load_issues(issues, 0)
+            else:
+                QMessageBox.information(self, T('title_info'), T('map_drop_no_track'))
+            return
+        self._map_tracks = self._map_tracks + segs
+        self._map_follow_video = len(self._map_tracks) >= 2
+        self._map_removed.difference_update(
+            {self._map_video_key(s.get('video')) for s in segs})
+        active = self._map_active_for(self._map_tracks)
+        try:
+            dlg.sync_tracks(self._map_tracks, active)
+        except RuntimeError:
+            self._map_dlg = None
+            return
+        self._refresh_map_highlight()
+        self._sync_map_playback()
+        self._sync_map_position()
+        self.statusBar().showMessage(
+            T('map_drop_added', n=len(segs), m=len(self._map_tracks)))
+        self._report_track_load_issues(issues, len(segs))
+
+    def _map_track_candidates(self, progress=None, issues=None):
+        """按素材列表当前选择求取地图轨迹集合; 返回 (tracks, err_key)。
+
+        选中的素材(可多选) -> 各自同名 SRT 的轨迹; 列表没有选中项时才退回当前视频
+        已加载的字幕。这是唯一的内容求取入口, 首次打开与已打开时的刷新共用,
+        保证「素材列表选择 -> 地图轨迹列表 -> _map_tracks -> 列表高亮」始终一致。
+        progress: 可选进度回调(见 _track_segments), 多选加载时驱动进度提示框.
+        issues: 可选列表, 收集未能加载轨迹的文件与原因(加载完成后弹窗告知用户).
+        """
+        sels = self._selected_video_paths()
+        if sels:
+            tracks = self._track_segments(sels, progress, issues)
+            if not tracks:
+                return None, 'track_no_points'
+            return tracks, ''
+        if not self.cues:
+            if issues is not None and self.video_path:
+                issues.append({'name': os.path.basename(self.video_path),
+                               'path': self.video_path, 'reason': 'no_srt'})
+            return None, 'track_no_srt'
+        pts = self._map_points_now()
+        if not pts:
+            if issues is not None and self.video_path:
+                reason = ('bad_gps' if any(getattr(c, 'bad_gps', False)
+                                           for c in self.cues) else 'no_gps')
+                issues.append({'name': os.path.basename(self.video_path),
+                               'path': self.video_path, 'reason': reason})
+            return None, 'track_no_points'
+        return [{'name': self._current_track_name(), 'points': pts,
+                 'video': self.video_path, 'srt': self.srt_path}], ''
+
+    # ---------------- 多轨迹加载进度提示 ----------------
+    def _track_loading_begin(self, total):
+        """多选(>=2)素材加载地图轨迹时显示带进度条的提示框; 单条无需提示。"""
+        if total < 2:
+            return None
+        try:
+            prog = TrackLoadDialog(total, self)
+            prog.show_loading()
+            return prog
+        except Exception:
+            return None
+
+    @staticmethod
+    def _track_loading_callback(prog):
+        if prog is None:
+            return None
+
+        def cb(index, total, name=''):
+            if index < total:
+                prog.set_progress(
+                    index, T('map_loading_tracks', i=min(index + 1, total),
+                             n=total, name=name or ''))
+        return cb
+
+    @staticmethod
+    def _track_loading_build(prog):
+        if prog is not None:
+            try:
+                prog.set_progress(prog.total + 1, T('map_loading_build'))
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _track_loading_finish(prog):
+        if prog is not None:
+            try:
+                prog.finish()
+            except RuntimeError:
+                pass
+
+    def _report_track_load_issues(self, issues, loaded):
+        """加载完成后弹出结果提示: 列出未能加载轨迹的文件及原因(无异常时不打扰)。"""
+        if not issues:
+            return
+        lines = []
+        for it in issues:
+            reason_key = 'track_issue_' + str(it.get('reason') or 'no_points')
+            reason = T(reason_key)
+            if reason == reason_key:
+                reason = T('track_issue_no_points')
+            lines.append(T('track_issue_line', name=it.get('name') or '', reason=reason))
+        text = (T('track_load_result', ok=int(loaded), fail=len(issues))
+                + '\n' + '\n'.join(lines))
+        QMessageBox.information(self, T('title_track_load'), text)
+
+    def _map_active_for(self, tracks):
+        """新内容里的激活项: 优先与当前视频对应的一条, 否则第 0 条(不改视频)。"""
+        cur = os.path.normcase(os.path.abspath(self.video_path)) if self.video_path else ''
+        for i, t in enumerate(tracks):
+            if cur and os.path.normcase(os.path.abspath(t.get('video') or '')) == cur:
+                return i
+        return 0
+
+    def _refresh_map_content(self, dlg):
+        """地图窗口已打开时再次点「在地图中查看轨迹」: 原地按当前选择刷新内容。
+
+        这是多选集合唯一的内容变更入口。刷新期间屏蔽地图里下拉框/列表的信号,
+        因此不会误发 trackSelected 造成「刷新 -> 选中 -> load_video -> 再刷新」回环;
+        也不改变主窗口当前视频与播放状态, 只同步地图内容/激活项/高亮/进度/蓝点。
+        多选加载时显示进度提示框并逐条刷新事件循环, 避免界面假死。
+        """
+        if getattr(self, '_map_loading', False):
+            return
+        self._map_loading = True
+        sels = self._selected_video_paths()
+        issues = []
+        prog = self._track_loading_begin(len(sels))
+        try:
+            tracks, err = self._map_track_candidates(
+                self._track_loading_callback(prog), issues)
+            if tracks is None:
+                self._track_loading_finish(prog)
+                prog = None
+                try:
+                    dlg.raise_()
+                    dlg.activateWindow()
+                except RuntimeError:
+                    return
+                # 新选择没有可用轨迹时保留原地图内容, 不把已有轨迹清空
+                if issues:
+                    self._report_track_load_issues(issues, 0)
+                else:
+                    QMessageBox.information(self, T('title_info'), T(err))
+                return
+            self._track_loading_build(prog)
+            try:
+                dlg.raise_()
+                dlg.activateWindow()
+            except RuntimeError:
+                return
+            self._map_tracks = tracks
+            self._map_follow_video = len(sels) < 2
+            self._map_removed.clear()      # 显式同步后恢复所有素材的自动追加资格
+            active = self._map_active_for(tracks)
+            try:
+                dlg.sync_tracks(tracks, active)
+            except RuntimeError:
+                self._map_dlg = None
+                return
+            self._track_loading_finish(prog)
+            prog = None
+            try:
+                dlg.raise_()
+                dlg.activateWindow()
+            except RuntimeError:
+                pass
+            self._refresh_map_highlight()
+            self._sync_map_playback()
+            self._sync_map_position()      # sync_tracks 已清掉旧蓝点, 这里按当前帧重新标注
+            self.statusBar().showMessage(T('map_synced', n=len(tracks)))
+            self._report_track_load_issues(issues, len(tracks))
+        finally:
+            self._map_loading = False
+            self._track_loading_finish(prog)
+
+    def _sync_map_playback(self):
+        """把播放/暂停状态、帧进度同步到地图窗口的播放控制条。"""
+        dlg = self._map_dialog_alive()
+        if dlg is None or not dlg.isVisible():
+            return
+        total = (self.frame_count / self.fps * 1000.0
+                 if (self.fps > 0 and self.frame_count > 0) else 0.0)
+        ms = self.current_time_ms() if self.frame_index >= 0 else 0.0
+        try:
+            dlg.set_playback(self.frame_index, self.frame_count, self.playing, ms, total)
+        except RuntimeError:
+            self._map_dlg = None
+
+    def _on_map_scrub_started(self):
+        self._map_scrub_was_playing = self.playing
+        self.pause()
+
+    def _on_map_scrub_moved(self, frame):
+        self.request_seek(int(frame))
+
+    def _on_map_scrub_ended(self):
+        if self._map_scrub_was_playing:
+            self.play()
+        self._map_scrub_was_playing = False
+
+    def _on_map_frame_seek(self, frame):
+        """地图窗口进度条直接跳转(点击滑轨/键盘): 视频跳到对应帧, 保持播放状态。"""
+        self.request_seek(frame)
+
+    def seek_to_time(self, ms):
+        """地图上点击轨迹点位 -> 视频跳到对应帧(保持原来的播放/暂停状态)。"""
+        if self.decoder is None or self.fps <= 0 or self.frame_count <= 0:
+            self.statusBar().showMessage(T('msg_no_video'))
+            return
+        frame = int(round(ms / 1000.0 * self.fps))
+        self.request_seek(frame)
+
+    def open_track_map(self):
+        """用当前 SRT(或多选素材的多条 SRT)的 GPS 坐标在内置地图窗口里显示轨迹。
+
+        窗口为非模态: 打开后主界面仍可播放视频, 地图上的蓝点会实时跟随当前位置;
+        地图窗口自带播放控制并与主界面联动; 点击轨迹上的点可让视频跳到对应帧;
+        多选素材时同时显示多条轨迹, 从下拉框/底部列表/点击彩色轨迹选中某一条时
+        主界面切换到对应视频, 但保持原有的播放/暂停状态(不自动播放);
+        窗口默认放在主界面旁边(不遮挡), 主界面全屏时放在尽量不遮挡播放画面的位置。
+        窗口已打开时再次点击 = 按素材列表当前选择原地刷新地图内容, 不重建窗口。
+        """
+        dlg = self._map_dialog_alive()
+        if dlg is not None:
+            self._refresh_map_content(dlg)
+            return
+        if getattr(self, '_map_loading', False):
+            return
+        sels = self._selected_video_paths()
+        issues = []
+        self._map_loading = True
+        prog = self._track_loading_begin(len(sels))
+        try:
+            tracks, err = self._map_track_candidates(
+                self._track_loading_callback(prog), issues)
+            if tracks is None:
+                self._track_loading_finish(prog)
+                prog = None
+                if issues:
+                    self._report_track_load_issues(issues, 0)
+                else:
+                    QMessageBox.information(self, T('title_info'), T(err))
+                return
+            self._track_loading_build(prog)
+            active = self._map_active_for(tracks)
+            dlg = self._new_map_dialog(tracks, active)
+            self._map_dlg = dlg
+            self._map_tracks = tracks
+            self._map_follow_video = len(sels) < 2
+            self._map_removed.clear()
+            self._track_loading_finish(prog)
+            prog = None
+            dlg.show()
+            self._place_map_dialog(dlg)
+            dlg.raise_()
+            dlg.activateWindow()
+            self._refresh_map_highlight()
+            self._sync_map_playback()
+            if self.decoder is not None and self.frame_index >= 0:
+                dlg.set_position(self.current_time_ms())
+            else:
+                dlg.set_position(None)
+            if getattr(self, '_video_fullscreen', False):
+                # 全屏播放期间手动打开地图: 同样进入极简模式并适配当前轨迹
+                self._apply_fullscreen_mini(dlg)
+            self._report_track_load_issues(issues, len(tracks))
+        finally:
+            self._map_loading = False
+            self._track_loading_finish(prog)
+
+    def _on_map_track_selected(self, idx):
+        """地图窗口选中另一条轨迹: 主界面切到该轨迹的视频, 但不自动播放。
+
+        选中轨迹只是切换激活轨迹/对应视频, 保持地图当前缩放级别与中心不缩放.
+        """
+        idx = int(idx)
+        if not (0 <= idx < len(self._map_tracks)):
+            return
+        path = self._map_tracks[idx]['video']
+        if not path or not os.path.isfile(path):
+            return
+        cur = os.path.normcase(os.path.abspath(self.video_path)) if self.video_path else ''
+        self._map_keep_view = True
+        try:
+            if os.path.normcase(os.path.abspath(path)) != cur:
+                self.load_video(path)
+            dlg = self._map_dialog_alive()
+            if dlg is not None and dlg.current_track_index() != idx:
+                dlg.set_active_track(idx, refit=False)
+        finally:
+            self._map_keep_view = False
+        self._sync_map_playback()
+        self._sync_map_position()
+
 
     # ---------------- 导出 ----------------
     def get_full_frame(self, idx):

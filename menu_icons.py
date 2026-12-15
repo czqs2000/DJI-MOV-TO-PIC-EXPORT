@@ -162,6 +162,22 @@ def _render(kind, size):
                                  QPointF(49, 31)]))
         p.setBrush(QBrush(QColor(WHITE)))
         p.drawEllipse(46, 14, 6, 6)
+    elif kind == 'act_view_map':         # 折叠地图 + 定位点
+        _line(p, INK, 3.4)
+        p.drawPolyline(QPolygonF([QPointF(8, 17), QPointF(23, 12),
+                                  QPointF(41, 18), QPointF(56, 13),
+                                  QPointF(56, 48), QPointF(41, 53),
+                                  QPointF(23, 47), QPointF(8, 52),
+                                  QPointF(8, 17)]))
+        p.drawLine(23, 12, 23, 47)
+        p.drawLine(41, 18, 41, 53)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(ACCENT)))
+        p.drawEllipse(26, 24, 12, 12)
+        p.drawPolygon(QPolygonF([QPointF(28, 33), QPointF(36, 33),
+                                 QPointF(32, 42)]))
+        p.setBrush(QBrush(QColor(WHITE)))
+        p.drawEllipse(30, 28, 4, 4)
     elif kind == 'act_switch_lang':      # 循环箭头
         _line(p, INK, 4.5)
         p.drawArc(12, 12, 40, 40, 40 * 16, 260 * 16)
@@ -196,7 +212,7 @@ def menu_icon(kind):
     if kind in CATEGORY_COLORS or kind.startswith('lang_') or kind in (
             'act_add_files', 'act_add_folder', 'act_exit', 'act_author',
             'act_software', 'act_switch_lang', 'act_export_track',
-            'list_remove', 'btn_clear'):
+            'act_view_map', 'list_remove', 'btn_clear'):
         for s in SIZES:
             icon.addPixmap(QPixmap.fromImage(_render(kind, s)))
     return icon
